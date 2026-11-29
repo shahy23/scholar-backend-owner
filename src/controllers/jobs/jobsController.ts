@@ -1,4 +1,118 @@
+import type { RequestHandler } from "express";
+import asyncHandler from "../../lib/async.handler.js";
+import { catalogFacetValues, readFacetValues } from "../../utils/catalogFacets.js";
 import { db } from "../../db/db_config.js";
+
+const COUNTRY_TO_CANONICAL: Record<string, string> = {
+    eg: "Egypt",
+    egy: "Egypt",
+    egypt: "Egypt",
+    fr: "France",
+    fra: "France",
+    france: "France",
+    de: "Germany",
+    deu: "Germany",
+    germany: "Germany",
+    us: "United States",
+    usa: "United States",
+    "united states": "United States",
+    "united states of america": "United States",
+    uk: "United Kingdom",
+    gb: "United Kingdom",
+    gbr: "United Kingdom",
+    "united kingdom": "United Kingdom",
+    sa: "Saudi Arabia",
+    ksa: "Saudi Arabia",
+    "saudi arabia": "Saudi Arabia",
+    ae: "United Arab Emirates",
+    uae: "United Arab Emirates",
+    "united arab emirates": "United Arab Emirates",
+    ca: "Canada",
+    canada: "Canada",
+    it: "Italy",
+    italy: "Italy",
+    nl: "Netherlands",
+    netherlands: "Netherlands",
+    tr: "Turkey",
+    turkey: "Turkey",
+    in: "India",
+    india: "India",
+    jp: "Japan",
+    japan: "Japan",
+    remote: "Remote",
+};
+
+const CANONICAL_TO_ALIASES: Record<string, string[]> = {
+    Egypt: ["Egypt", "EG", "EGY"],
+    France: ["France", "FR", "FRA"],
+    Germany: ["Germany", "DE", "DEU"],
+    "United States": ["United States", "US", "USA", "United States of America"],
+    "United Kingdom": ["United Kingdom", "UK", "GB", "GBR"],
+    "Saudi Arabia": ["Saudi Arabia", "SA", "KSA"],
+    "United Arab Emirates": ["United Arab Emirates", "AE", "UAE"],
+    Canada: ["Canada", "CA"],
+    Italy: ["Italy", "IT"],
+    Netherlands: ["Netherlands", "NL"],
+    Turkey: ["Turkey", "TR"],
+    India: ["India", "IN"],
+    Japan: ["Japan", "JP"],
+    Remote: ["Remote"],
+};
+
+function canonicalCountry(raw: string | null | undefined): string | null {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) return null;
+    return COUNTRY_TO_CANONICAL[trimmed.toLowerCase()] ?? trimmed;
+}
+
+function expandCountryAliases(values: string[]): string[] {
+    const expanded = new Set<string>();
+    for (const value of values) {
+        const canonical = canonicalCountry(value);
+        if (!canonical) continue;
+        expanded.add(value.trim());
+        expanded.add(canonical);
+        for (const alias of CANONICAL_TO_ALIASES[canonical] ?? []) {
+            expanded.add(alias);
+        }
+    }
+    return [...expanded];
+}
+
+export const getJobFacets: RequestHandler = asyncHandler(async (_req, res) => {
+    const [jobsWithBranch, disciplines, companies, sources] = await Promise.all([
+        db.job.findMany({
+            select: {
+                branch: { select: { country: true } },
+            },
+        }),
+        db.job.groupBy({ by: ["industry"] }),
+        db.company.findMany({
+            where: { jobs: { some: {} } },
+            select: { id: true, name: true },
+            orderBy: [{ name: "asc" }, { id: "asc" }],
+        }),
+        db.job.groupBy({ by: ["source"] }),
+    ]);
+
+    const countryCounts: Record<string, number> = {};
+    for (const row of jobsWithBranch) {
+        const name = canonicalCountry(row.branch?.country);
+        if (name) {
+            countryCounts[name] = (countryCounts[name] ?? 0) + 1;
+        }
+    }
+    const countries = Object.keys(countryCounts).sort((a, b) => a.localeCompare(b));
+    const sourceValues = catalogFacetValues(sources.map(row => row.source));
+
+    res.json({ success: true, data: {
+        countries,
+        countryCounts,
+        disciplines: catalogFacetValues(disciplines.map(row => row.industry)),
+        companies,
+        sources: sourceValues.length > 0 ? sourceValues : ["linkedin", "wuzzuf"],
+    } });
+});
 
 export const getJobsController = async (req, res) => {
     try {
@@ -11,6 +125,7 @@ export const getJobsController = async (req, res) => {
             country,
             discipline,
             company,
+            source,
             type,
             seniority,
         } = req.query;
@@ -28,7 +143,6 @@ export const getJobsController = async (req, res) => {
             "type",
             "seniority",
             "postedAt",
-            "createdAt",
         ];
 
         const sortField = allowedSortFields.includes(sortBy as string)
@@ -36,6 +150,12 @@ export const getJobsController = async (req, res) => {
             : "postedAt";
 
         const sortDirection = sortOrder === "asc" ? "asc" : "desc";
+
+        const countries = readFacetValues(req.query.countries);
+        const disciplines = readFacetValues(req.query.disciplines);
+        const companyIds = readFacetValues(req.query.companyIds)
+            .filter(value => /^[1-9]\d*$/.test(value) && Number(value) <= 2_147_483_647)
+            .map(Number);
 
         const where: any = {
             ...(search && {
@@ -61,9 +181,16 @@ export const getJobsController = async (req, res) => {
                 ],
             }),
 
-            ...(discipline && {
+            ...(disciplines.length ? { industry: { in: disciplines, mode: "insensitive" } } : discipline && {
                 industry: {
                     contains: discipline as string,
+                    mode: "insensitive" as const,
+                },
+            }),
+
+            ...(source && {
+                source: {
+                    equals: String(source).trim(),
                     mode: "insensitive" as const,
                 },
             }),
@@ -76,23 +203,30 @@ export const getJobsController = async (req, res) => {
                 seniority: seniority as any,
             }),
 
+            ...(companyIds.length && { companyId: { in: companyIds } }),
+
             ...(company && {
-                OR: [
-                    ...(isNaN(parseInt(company as string, 10))
-                        ? []
-                        : [{ companyId: parseInt(company as string, 10) }]),
+                // Keep company matching separate from the keyword search OR.
+                AND: [
                     {
-                        company: {
-                            name: {
-                                contains: company as string,
-                                mode: "insensitive" as const,
+                        OR: [
+                            ...(isNaN(parseInt(company as string, 10))
+                                ? []
+                                : [{ companyId: parseInt(company as string, 10) }]),
+                            {
+                                company: {
+                                    name: {
+                                        contains: company as string,
+                                        mode: "insensitive" as const,
+                                    },
+                                },
                             },
-                        },
+                        ],
                     },
                 ],
             }),
 
-            ...(country && {
+            ...(countries.length ? { branch: { country: { in: expandCountryAliases(countries), mode: "insensitive" } } } : country && {
                 branch: {
                     country: {
                         contains: country as string,
@@ -400,5 +534,52 @@ export const deleteJobController = async (req, res) => {
             success: false,
             message: "Internal server error",
         });
+    }
+};
+export const recordJobVisitController = async (req, res) => {
+    try {
+        const { incrementJobVisits } = await import("../../lib/jobsDb.js");
+        const id = req.params?.id || req.body?.id;
+        if (!id) {
+            return res.status(400).json({ success: false, message: "Job ID is required" });
+        }
+        const result = await incrementJobVisits(id);
+        if (result.notFound) {
+            return res.status(404).json({ success: false, message: "Job not found" });
+        }
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Error recording job visit:", error);
+        return res.status(500).json({ success: false, message: "Internal server error" });
+    }
+};
+
+export const markJobTakenController = async (req, res) => {
+    try {
+        const { markJobAsTaken } = await import("../../lib/jobsDb.js");
+        const id = req.params?.id || req.body?.id;
+        if (!id) {
+            return res.status(400).json({ success: false, message: "Job ID is required" });
+        }
+        const result = await markJobAsTaken(id);
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Error marking job as taken:", error);
+        return res.status(500).json({ success: false, message: "Internal server error" });
+    }
+};
+
+export const insertBatchJobsController = async (req, res) => {
+    try {
+        const { insertBatchJobs } = await import("../../lib/jobsDb.js");
+        const jobs = Array.isArray(req.body) ? req.body : req.body?.jobs;
+        if (!jobs || !Array.isArray(jobs)) {
+            return res.status(400).json({ success: false, message: "Expected an array of jobs" });
+        }
+        const result = await insertBatchJobs(jobs);
+        return res.status(201).json(result);
+    } catch (error) {
+        console.error("Error inserting batch jobs:", error);
+        return res.status(500).json({ success: false, message: "Internal server error" });
     }
 };

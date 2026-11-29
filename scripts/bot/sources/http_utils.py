@@ -1,14 +1,23 @@
 """
-Shared HTTP helpers with session reuse, timeouts, and error handling.
+Shared HTTP helpers with session reuse, optional SOCKS5 proxy (Cloudflare WARP),
+timeouts, and error handling.
 """
 
 import logging
-import requests
+import os
+from curl_cffi import requests
 from config import REQUEST_TIMEOUT
 
 log = logging.getLogger(__name__)
 
-_session = requests.Session()
+_proxy_url = os.environ.get("ALL_PROXY") or os.environ.get("HTTPS_PROXY")
+_proxies = (
+    {"http": _proxy_url, "https": _proxy_url}
+    if _proxy_url
+    else None
+)
+
+_session = requests.Session(impersonate="safari15_3", proxies=_proxies)
 _session.headers.update({
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -27,7 +36,7 @@ def get_json(url: str, params: dict = None, headers: dict = None,
         resp = _session.get(url, params=params, headers=headers, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
-    except requests.RequestException as e:
+    except requests.errors.RequestsError as e:
         log.warning(f"GET {url} failed: {e}")
         return None
     except ValueError as e:
@@ -42,7 +51,7 @@ def post_json(url: str, payload: dict = None, headers: dict = None,
         resp = _session.post(url, json=payload, headers=headers, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
-    except requests.RequestException as e:
+    except requests.errors.RequestsError as e:
         log.warning(f"POST {url} failed: {e}")
         return None
     except ValueError as e:
@@ -57,6 +66,6 @@ def get_text(url: str, params: dict = None, headers: dict = None,
         resp = _session.get(url, params=params, headers=headers, timeout=timeout)
         resp.raise_for_status()
         return resp.text
-    except requests.RequestException as e:
+    except requests.errors.RequestsError as e:
         log.warning(f"GET text {url} failed: {e}")
         return None
